@@ -123,6 +123,12 @@ final class MixerStore {
     @ObservationIgnored private var pollTimer: Timer?
     @ObservationIgnored private var started = false
     @ObservationIgnored private var saveWorkItem: DispatchWorkItem?
+    /// False while another user is on the console (fast user switching).
+    /// A switched-out SourceMix must hold no taps or aggregate devices: they
+    /// would keep muting processes and pin audio to this user's output
+    /// device, so the active user's device changes would appear to do nothing.
+    @ObservationIgnored private var sessionActive = LoginSession.isOnConsole
+    @ObservationIgnored private var sessionObservers: [NSObjectProtocol] = []
 
     private init() {}
 
@@ -153,6 +159,17 @@ final class MixerStore {
             MainActor.assumeIsolated { self?.refresh() }
         }
         pollTimer?.tolerance = 0.3
+
+        let center = NSWorkspace.shared.notificationCenter
+        sessionObservers = [
+            center.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.sessionActivityChanged(active: false) }
+            },
+            center.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.sessionActivityChanged(active: true) }
+            }
+        ]
+        if !sessionActive { log.notice("Launched in an inactive login session; taps paused") }
 
         permission = AudioCapturePermission.status
         if permission != .authorized {
@@ -205,6 +222,20 @@ final class MixerStore {
         }
     }
 
+    private func sessionActivityChanged(active: Bool) {
+        guard active != sessionActive else { return }
+        sessionActive = active
+        if active {
+            // The output may have changed while we were switched out.
+            log.notice("Login session active again; resuming")
+            attachToDefaultOutput()
+            refresh()
+        } else {
+            log.notice("Login session switched out; releasing all taps")
+            for source in sources { source.stopTap() }
+        }
+    }
+
     private func defaultOutputChanged() {
         let newDevice = (try? AudioObjectID.defaultOutputDevice()) ?? .unknownObject
         guard newDevice != outputDevice else { return }
@@ -250,7 +281,7 @@ final class MixerStore {
 
         for object in objects {
             let pid = object.processPID
-            guard pid > 0, pid != ownPID else { continue }
+            guard pid > 0, pid != ownPID, !ProcessOwnership.belongsToOtherUser(pid) else { continue }
             let bundleID = object.processBundleID
             if let bundleID, Self.ignoredBundleIDs.contains(bundleID) { continue }
             let owner = ProcessOwnership.owningApplication(for: pid)
@@ -356,7 +387,7 @@ final class MixerStore {
         }
     }
 
-    private var canTap: Bool { permission == .authorized && bypassReason == nil }
+    private var canTap: Bool { permission == .authorized && bypassReason == nil && sessionActive }
 
     /// Background services that report output constantly or must never be
     /// tapped (speech recognition, audio relays).
@@ -404,6 +435,7 @@ final class MixerStore {
         lines.append("Bypass: \(bypassReason ?? "no")")
         let st = AppSettings.shared
         lines.append("Settings: limiter \(st.limiter.title), drift \(st.drift.title), surround \(st.surround.title)")
+        lines.append("Login session active: \(sessionActive) (uid \(getuid()))")
         lines.append("Output: \(outputDevice.name) id \(outputDevice) uid \(outputDevice.deviceUID ?? "?") transport \(outputDevice.transportType.fourCCString) @ \(outputDevice.nominalSampleRate) Hz, streams out \(outputDevice.streamChannelSummary(scope: kAudioObjectPropertyScopeOutput)) in \(outputDevice.streamChannelSummary(scope: kAudioObjectPropertyScopeInput))")
         lines.append("Devices: \(Self.deviceListDescription())")
         lines.append("System volume \(systemVolume) muted \(systemMuted)")

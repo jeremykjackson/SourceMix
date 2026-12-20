@@ -77,6 +77,38 @@ enum ProcessOwnership {
         }
         return NSRunningApplication(processIdentifier: pid)
     }
+
+    /// The user ID that owns `pid`, or nil if the process can't be inspected
+    /// (e.g. it has already exited). Uses sysctl, which works across users
+    /// where `proc_pidinfo` is denied.
+    static func userID(of pid: pid_t) -> uid_t? {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&mib, u_int(mib.count), &info, &size, nil, 0) == 0, size > 0 else { return nil }
+        return info.kp_eproc.e_ucred.cr_uid
+    }
+
+    /// True when `pid` belongs to a *different* human login (fast user
+    /// switching). Core Audio's process list is system-wide, so without this
+    /// check SourceMix would tap – and mute – another user's apps and play
+    /// them on this user's output device. System daemons (uid < 500, e.g.
+    /// systemsoundserverd, audio driver services) are not excluded.
+    static func belongsToOtherUser(_ pid: pid_t) -> Bool {
+        guard let uid = userID(of: pid) else { return true }
+        return uid != getuid() && uid >= 500
+    }
+}
+
+// MARK: - Login session
+
+enum LoginSession {
+    /// Whether this app's login session is the one currently on the console
+    /// (i.e. not switched out via fast user switching).
+    static var isOnConsole: Bool {
+        guard let info = CGSessionCopyCurrentDictionary() as? [String: Any] else { return true }
+        return (info[kCGSessionOnConsoleKey as String] as? Bool) ?? true
+    }
 }
 
 // MARK: - System output (default device volume / mute)
